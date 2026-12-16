@@ -382,6 +382,89 @@ def _compose_image_refs(host):
     return refs
 
 
+def _service_image_ref(host, service):
+    """按服务名取 Compose 中该服务的 image 引用（不依赖镜像列表顺序）。"""
+    text = hostio.read_text(host.compose_file, "Compose 模板")
+    current = None
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 2 and line.strip().endswith(":"):
+            current = line.strip()[:-1].strip()
+        elif current == service and line.strip().startswith("image:"):
+            return line.split(":", 1)[1].strip().strip('"').strip("'")
+    raise CommandError(f"Compose 缺少 {service} 服务镜像")
+
+
+def _probe_couchdb_image_curl(host):
+    """部署前隔离探测 CouchDB 固定镜像内是否有可用的 curl（设计 §4.1.1）。"""
+    ref = _service_image_ref(host, "couchdb")
+    if not ref or deploy.check_pinned_images("image: " + ref):
+        raise CommandError("CouchDB 服务镜像未固定到版本与 digest")
+    probe = host.run(["docker", "run", "--rm", "--network", "none", ref, "curl", "--version"], timeout=30)
+    if getattr(probe, "returncode", 1) != 0:
+        raise CommandError("CouchDB 固定镜像 curl 能力探测失败")
+    return True
+
+
+_CADDY_APPLIED_KEY = "caddy_applied_config_sha256"
+
+
+def _validate_caddy_candidate(host, rendered):
+    """用 Caddy 自身校验候选配置；四个变量走进程环境，值不进 argv。"""
+    image = _service_image_ref(host, "caddy")
+    values = {}
+    for key in ("COUCHDB_DOMAIN", "ACME_EMAIL", "DASHBOARD_USER", "DASHBOARD_PASSWORD_HASH"):
+        value = host.get(key) or ""
+        if not value:
+            raise CommandError("Caddy 配置校验缺少变量：" + key)
+        values[key] = value
+    fd, name = tempfile.mkstemp(prefix=".Caddyfile.candidate-", dir=str(host.caddy_log_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+        env = dict(values)
+        env["PATH"] = os.environ.get("PATH", "")
+        r = host.run(["docker", "run", "--rm", "--network", "none",
+                      "-e", "COUCHDB_DOMAIN", "-e", "ACME_EMAIL", "-e", "DASHBOARD_USER",
+                      "-e", "DASHBOARD_PASSWORD_HASH", "--entrypoint", "caddy",
+                      "-v", f"{name}:/etc/caddy/Caddyfile:ro", image,
+                      "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"],
+                     timeout=30, env=env)
+        if getattr(r, "returncode", 1) != 0:
+            raise CommandError("Caddy 配置校验失败")
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+
+
+def _apply_caddy_config(host, conn, rendered):
+    """候选有变化或未应用时校验→原子写→只重建 Caddy；完全相同仍走普通 up。"""
+    digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    try:
+        disk = host.caddy_rendered.read_text(encoding="utf-8")
+    except OSError:
+        disk = None
+    if state.get_kv(conn, _CADDY_APPLIED_KEY, "") == digest and disk == rendered:
+        r = host.compose("up", "-d", "--no-deps", "caddy")
+        if not getattr(r, "ok", False):
+            raise CommandError("Caddy 启动失败")
+        return False
+    _validate_caddy_candidate(host, rendered)
+    from ops_engine import write_atomic
+    write_atomic(host.caddy_rendered, rendered)
+    r = host.compose("up", "-d", "--no-deps", "--force-recreate", "caddy")
+    if not getattr(r, "ok", False):
+        raise CommandError("Caddy 配置应用失败")
+    state.set_kv(conn, _CADDY_APPLIED_KEY, digest, _now(host))
+    conn.commit()
+    return True
+
+
 def _verify_version_records(host, allow_generate=False):
     """核验 DEPLOYED_COMMIT 与 docker/DEPLOYED_IMAGES.txt 的可追溯版本记录。
 
@@ -479,6 +562,7 @@ def handle_deploy(call, host=None):
                 hostio.require_private_file(host.restic_password_path)
                 host.restic_env()
                 _verify_version_records(host, allow_generate=True)
+                _probe_couchdb_image_curl(host)
                 _restic_repo_check(host, allow_init=init_repo)
                 _ensure_host_layout(host)
                 # 1. 仅启动 CouchDB（不得先启 init）
@@ -502,11 +586,7 @@ def handle_deploy(call, host=None):
                 # 6. 渲染并启动 Caddy（模板优先）
                 template = hostio.read_text(host.caddy_template, "Caddy 模板")
                 rendered = deploy.render_caddy(template, [m["db_name"] for m in mappings])
-                from ops_engine import write_atomic
-                write_atomic(host.caddy_rendered, rendered)
-                r = host.compose("up", "-d", "caddy")
-                if not getattr(r, "ok", False):
-                    return _fail(call, "Caddy 启动失败")
+                _apply_caddy_config(host, conn, rendered)
                 _ensure_service_accounts(host)
                 _install_host_files(host, conn)
                 _say(call, f"部署完成：成员 {len(mappings)}，新建 {created}，跨库读写拒绝各 {cross}")
@@ -1043,7 +1123,12 @@ def handle_resume_backup(call, host=None):
             conn = _open(call, host)
             try:
                 storage.require_idle(conn)
+                was_paused = state.get_kv(conn, "backup_paused", "0") == "1"
                 storage.set_backup_paused(conn, _now(host), False)
+                if was_paused:
+                    # 低频刷新点：真正由挂起转为恢复后才回读一次仓库引用量。
+                    # _refresh_cos_stats 自己提交状态；失败只标 stale，不影响本次恢复。
+                    _refresh_cos_stats(conn, host, _now(host))
                 _say(call, "已恢复备份")
                 return EXIT_OK
             finally:

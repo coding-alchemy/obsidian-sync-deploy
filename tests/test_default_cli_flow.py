@@ -255,9 +255,20 @@ def _run(world, argv, isatty=True, internal=False, stdin=None, euid=0, sudo_user
         stack.enter_context(mock.patch("os.chown"))
         calls = stack.enter_context(_safety.blocked_io(
             feishu=feishu, write_root=world.base, restic=world.restic))
+        for attr, val in {
+            "DEFAULT_ENV_FILE": str(world.envfile), "DEFAULT_PROJECT_ROOT": str(world.project),
+            "DEFAULT_DATA_ROOT": str(world.data), "DEFAULT_SECRETS_DIR": str(world.secrets),
+            "DEFAULT_CRON_PATH": str(world.cron), "DEFAULT_SUDOERS_PATH": str(world.sudoers),
+            "DEFAULT_LOGROTATE_PATH": str(world.logrotate),
+        }.items():
+            stack.enter_context(mock.patch.object(hostio, attr, val))
+        for attr, val in {
+            "DASHBOARD_DIR": world.dashboard, "STATUS_JSON": world.dashboard / "status.json",
+            "LOG_SUMMARY_DIR": world.dashboard / "logs", "DEPLOY_ROOT": str(world.project),
+            "CRON_PATH": world.cron, "SUDOERS_PATH": world.sudoers,
+        }.items():
+            stack.enter_context(mock.patch.object(ops_engine, attr, val))
         try:
-            stack.enter_context(mock.patch.object(ops_engine, "STATUS_JSON", world.dashboard / "status.json"))
-            stack.enter_context(mock.patch.object(ops_engine, "LOG_SUMMARY_DIR", world.dashboard / "logs"))
             stack.enter_context(mock.patch.object(commands, "_host", lambda call, host=None: world.host))
             free_bytes = getattr(world, "disk_free_bytes", world.disk_free_gib * 1024**3)
             stack.enter_context(mock.patch("os.statvfs", return_value=SimpleNamespace(

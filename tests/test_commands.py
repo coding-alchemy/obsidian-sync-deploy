@@ -41,14 +41,19 @@ class DefaultHandlerTests(unittest.TestCase):
 
     def test_backup_without_window_is_rejected_from_main(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env_file = Path(tmp) / "docker.env"
+            project = Path(tmp) / "opt" / "obsidian-sync-deploy"
+            (project / "docker").mkdir(parents=True)
+            env_file = project / "docker" / ".env"
             env_file.write_text("COUCHDB_USER=admin\nVAULT_MAPPINGS="
                                 + json.dumps([{"db_name": "notes", "user_name": "sync-notes"}]) + "\n")
             out = io.StringIO()
-            code = ops_engine.main(["backup", "--confirm-action", "backup",
-                                    "--confirm-scope", "all-vaults"],
-                                   env={"SUDO_USER": "", "DEPLOY_ENV_FILE": str(env_file)},
-                                   stdin=io.StringIO(), stdout=out, isatty=True)
+            from unittest import mock
+            with mock.patch.object(hostio, "DEFAULT_ENV_FILE", str(env_file)), \
+                    mock.patch.object(hostio, "DEFAULT_PROJECT_ROOT", str(project)):
+                code = ops_engine.main(["backup", "--confirm-action", "backup",
+                                        "--confirm-scope", "all-vaults"],
+                                       env={"SUDO_USER": "", "DEPLOY_ENV_FILE": str(env_file)},
+                                       stdin=io.StringIO(), stdout=out, isatty=True)
             self.assertEqual(code, 3)
             self.assertIn("缺少人工批准的维护窗口", out.getvalue())
 

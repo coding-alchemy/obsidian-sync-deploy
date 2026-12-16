@@ -37,11 +37,11 @@ description: Obsidian Self-hosted LiveSync 部署的受控运维代办（只读�
 | `stop` | `stop` | `couchdb-only` |
 | `stop --all` | `stop` | `all-services` |
 | `backup --window-minutes <正数>` | `backup` | `all-vaults` |
-| `compact <库名\|all>` | `compact` | `<同一库名或 all>` |
+| `compact <库名\|all>` | `compact` | `<同一库名或 all>`（`all` 为保留的全库作用域，不是库名） |
 | `restore-verify` | `restore-verify` | `latest-complete` |
 | `restore-verify --snapshot <全 ID>` | `restore-verify` | `<同一 64 位全 ID>` |
 
-`couchdb-only` 的批准参数**不能**用于 `stop --all`；库名或快照 ID 与批准范围不一致一律被拒。`backup` 必须同时传管理员当次批准的正数 `--window-minutes`：窗口从批准时点起算，实际停库前再次复核。缺失、非正、到期或人工停机意图与容器状态冲突时拒绝。停库期间同步中断，实际可能持续数小时。
+`couchdb-only` 的批准参数**不能**用于 `stop --all`；库名或快照 ID 与批准范围不一致一律被拒。库名 `all` 是保留字，任何已有该映射的部署都会在压缩前被拒绝，应请管理员人工改名，不得自行改名或删库。部署、看板、状态、锁与恢复路径必须符合设计 §2.2 固定生产布局；任何偏离会在触碰锁或状态前被拒绝。`backup` 必须同时传管理员当次批准的正数 `--window-minutes`：窗口从批准时点起算，实际停库前再次复核。缺失、非正、到期或人工停机意图与容器状态冲突时拒绝。停库期间同步中断，实际可能持续数小时。
 
 ## 永不代办
 

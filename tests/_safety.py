@@ -38,7 +38,7 @@ def install():
                                ops_engine.STATUS_JSON, ops_engine.LOG_SUMMARY_DIR,
                                ops_engine.CRON_PATH, ops_engine.SUDOERS_PATH)
     ops_engine.DEPLOY_ROOT = str(_ROOT / "opt" / "obsidian-sync-deploy")
-    ops_engine.DASHBOARD_DIR = _ROOT / "var" / "dashboard"
+    ops_engine.DASHBOARD_DIR = _ROOT / "var" / "lib" / "obsidian-livesync" / "dashboard"
     ops_engine.STATUS_JSON = ops_engine.DASHBOARD_DIR / "status.json"
     ops_engine.LOG_SUMMARY_DIR = ops_engine.DASHBOARD_DIR / "logs"
     ops_engine.CRON_PATH = _ROOT / "etc" / "cron.d" / "obsidian-livesync"
@@ -51,7 +51,7 @@ def install():
                            hostio.DEFAULT_CRON_PATH, hostio.DEFAULT_SUDOERS_PATH,
                            hostio.DEFAULT_LOGROTATE_PATH)
     hostio.DEFAULT_ENV_FILE = deploy.DEPLOY_ENV_FILE
-    hostio.DEFAULT_DATA_ROOT = str(_ROOT / "var" / "obsidian-livesync")
+    hostio.DEFAULT_DATA_ROOT = str(_ROOT / "var" / "lib" / "obsidian-livesync")
     hostio.DEFAULT_PROJECT_ROOT = str(_ROOT / "opt" / "obsidian-sync-deploy")
     hostio.DEFAULT_SECRETS_DIR = str(_ROOT / "etc" / "obsidian-backup")
     hostio.DEFAULT_CRON_PATH = str(_ROOT / "etc" / "cron.d" / "obsidian-livesync")

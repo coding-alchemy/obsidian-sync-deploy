@@ -163,17 +163,17 @@ def needs_confirmation(level, *, agent, isatty):
 
 
 # ------------------------------------------------------------------ 只读查询
-def read_published_status():
-    """只读已发布的 status.json；未发布或不可读返回 None，不产生任何副作用。"""
+def read_published_status(env=None):
+    """只读固定发布目录的 status.json；未发布或不可读返回 None，不产生任何副作用。"""
     try:
-        return json.loads(STATUS_JSON.read_text(encoding="utf-8"))
+        return json.loads(Path(STATUS_JSON).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
 
-def read_published_log(source):
+def read_published_log(source, env=None):
     try:
-        return json.loads((LOG_SUMMARY_DIR / f"{source}.json").read_text(encoding="utf-8"))
+        return json.loads((Path(LOG_SUMMARY_DIR) / f"{source}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
@@ -271,7 +271,7 @@ def render_status_text(view):
 
 
 def handle_status(call):
-    view = status_view(read_published_status())
+    view = status_view(read_published_status(call.env))
     if call.args.as_json:
         payload = view if view is not None else {"sampled_at": None, "state": "unknown"}
         call.out.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
@@ -284,7 +284,7 @@ def handle_status(call):
 
 
 def handle_logs(call):
-    summary = read_published_log(call.args.source)
+    summary = read_published_log(call.args.source, call.env)
     if summary is None:
         call.out.write(f"{call.args.source}：未知（尚未发布摘要）\n")
         return EXIT_OK
@@ -537,6 +537,12 @@ def main(argv=None, *, env=None, stdin=None, stdout=None, handlers=None, isatty=
     if reason:
         out.write(f"拒绝：{reason}\n")
         return EXIT_DENIED
+    if handlers is None and level != "L1":
+        from opslib import hostio as _hostio
+        problem = _hostio.trusted_layout_problem(env)
+        if problem:
+            out.write(f"拒绝：{problem}\n")
+            return EXIT_DENIED
     try:
         approved_action = _single(getattr(args, "confirm_action", []), "--confirm-action")
         approved_scope = _single(getattr(args, "confirm_scope", []), "--confirm-scope")

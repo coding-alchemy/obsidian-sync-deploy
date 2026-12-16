@@ -11,7 +11,7 @@ from pathlib import Path
 MAX_VAULTS = 5
 _DB_RE = re.compile(r"[a-z][a-z0-9_+-]{0,63}")
 _USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-RESERVED_DB_NAMES = {"ops-status", "_up", "_session", "_cluster_setup", "_users", "_active_tasks"}
+RESERVED_DB_NAMES = {"ops-status", "_up", "_session", "_cluster_setup", "_users", "_active_tasks", "all"}
 
 # P2-4B：受控部署映射来源。管理员无需导出整份 .env，也不允许进程环境里的旧单库映射
 # 覆盖实际部署配置；只读取 VAULT_MAPPINGS 与 COUCHDB_USER 两个键，任何口令都不读取、不返回。
@@ -153,6 +153,8 @@ def validate_mappings(mappings, admin_names):
         db, user = item["db_name"], item["user_name"]
         if not isinstance(db, str) or not _DB_RE.fullmatch(db):
             raise ValueError(f"{where}库名非法")
+        if db == "all":
+            raise ValueError(f"{where}库名 all 为全库压缩作用域保留字，请人工改名后重新部署，未改动任何数据")
         if db in RESERVED_DB_NAMES:
             raise ValueError(f"{where}库名与保留路径冲突")
         if not isinstance(user, str) or not _USER_RE.fullmatch(user):

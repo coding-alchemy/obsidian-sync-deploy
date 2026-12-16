@@ -67,7 +67,9 @@ def main(argv=None, *, runner=None, stdin=None, stdout=None, production_state=No
     if not bool(getattr(stream, "isatty", lambda: False)()):
         out.write("拒绝：L3 清理必须在管理员交互终端执行\n")
         return EXIT_DENIED
-    state = PRODUCTION_STATE if production_state is None else Path(production_state)
+    if production_state is None:
+        production_state = PRODUCTION_STATE
+    state = Path(production_state)
     if state.exists():
         out.write("检测到生产状态库，请在受控维护端执行，未执行任何操作\n")
         return EXIT_USAGE

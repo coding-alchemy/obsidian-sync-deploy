@@ -30,6 +30,82 @@ DEFAULT_LOGROTATE_PATH = "/etc/logrotate.d/obsidian-livesync"
 COUCH_HOST = "127.0.0.1"
 COUCH_PORT = 5984
 
+# 设计 §2.2 固定生产布局。测试夹具只替换 DEFAULT_* 常量（指向临时树），生产代码
+# 不接受任何可以改道的“可信根”环境变量。
+
+
+def _norm_path(value) -> str:
+    return os.path.normpath(os.path.abspath(str(value)))
+
+
+def expected_layout() -> dict:
+    """返回设计 §2.2 的固定生产路径集合（默认常量可被测试夹具整体 patch）。"""
+    project = Path(DEFAULT_PROJECT_ROOT)
+    data = Path(DEFAULT_DATA_ROOT)
+    secrets = Path(DEFAULT_SECRETS_DIR)
+    return {
+        "env_file": Path(DEFAULT_ENV_FILE),
+        "project_root": project,
+        "data_root": data,
+        "state_dir": data / "state",
+        "dashboard_dir": data / "dashboard",
+        "caddy_log_dir": data / "caddy-logs",
+        "secrets_dir": secrets,
+        "restic_env_path": secrets / "restic.env",
+        "restic_password_path": secrets / "password",
+        "cron_path": Path(DEFAULT_CRON_PATH),
+        "sudoers_path": Path(DEFAULT_SUDOERS_PATH),
+        "logrotate_path": Path(DEFAULT_LOGROTATE_PATH),
+    }
+
+
+_ENV_LAYOUT_KEYS = (
+    ("DEPLOY_ENV_FILE", "env_file"), ("OPS_PROJECT_ROOT", "project_root"),
+    ("DATA_ROOT", "data_root"), ("STATE_DIR", "state_dir"),
+    ("DASHBOARD_DIR", "dashboard_dir"), ("CADDY_LOG_DIR", "caddy_log_dir"),
+    ("OBSIDIAN_BACKUP_DIR", "secrets_dir"), ("RESTIC_ENV_FILE", "restic_env_path"),
+    ("RESTIC_PASSWORD_FILE", "restic_password_path"), ("CRON_PATH", "cron_path"),
+    ("SUDOERS_PATH", "sudoers_path"), ("LOGROTATE_PATH", "logrotate_path"),
+)
+
+
+def trusted_layout_problem(env=None):
+    """返回固定布局偏离的中文原因；合法返回 None。绝不触发外部调用。
+
+    同时校验业务实际属性（Host 从部署文件解析得到的值）与进程环境覆盖值：任一处
+    指向非固定布局都拒绝，避免“环境与文件各说各话”的绕过。
+    """
+    env = os.environ if env is None else env
+    expected = expected_layout()
+    try:
+        host = Host(env)
+        actual = {
+            "env_file": host.env_file, "project_root": host.project_root,
+            "data_root": host.data_root, "state_dir": host.state_dir,
+            "dashboard_dir": host.dashboard_dir, "caddy_log_dir": host.caddy_log_dir,
+            "secrets_dir": host.secrets_dir, "restic_env_path": host.restic_env_path,
+            "restic_password_path": host.restic_password_path,
+            "cron_path": host.cron_path, "sudoers_path": host.sudoers_path,
+            "logrotate_path": host.logrotate_path,
+        }
+        values = host.values()
+    except HostError:
+        return "部署环境文件不可读，无法验证固定生产路径"
+    for name, value in actual.items():
+        if _norm_path(value) != _norm_path(expected[name]):
+            return f"可信路径布局偏离设计 §2.2：{name} 必须为固定生产布局"
+    for key, name in _ENV_LAYOUT_KEYS:
+        raw = env.get(key)
+        if raw not in (None, "") and _norm_path(raw) != _norm_path(expected[name]):
+            return f"可信路径布局偏离设计 §2.2：{name} 必须为固定生产布局"
+    for key, name in _ENV_LAYOUT_KEYS:
+        if key == "DEPLOY_ENV_FILE":
+            continue
+        raw = values.get(key)
+        if raw not in (None, "") and _norm_path(raw) != _norm_path(expected[name]):
+            return f"可信路径布局偏离设计 §2.2：{name} 必须为固定生产布局"
+    return None
+
 
 class HostError(RuntimeError):
     """宿主机接口失败。消息必须是固定文案，不得包含凭据或外部响应正文。"""
