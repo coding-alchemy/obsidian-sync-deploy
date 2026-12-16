@@ -1,0 +1,57 @@
+version: v2
+title: Obsidian + Self-hosted LiveSync 跨终端知识库架构
+size: [1800, 1200]
+theme:
+  colors:
+    bg: "#F3F6FA"
+    paper: "#FFFFFF"
+    ink: "#142338"
+    muted: "#5E6D80"
+    line: "#D5DFEA"
+    navy: "#142B46"
+    navy2: "#1D3B5E"
+    teal: "#0B8F8A"
+    tealSoft: "#E4F5F2"
+    cyan: "#2C7FB8"
+    cyanSoft: "#EAF3FA"
+    amber: "#C77A13"
+    amberSoft: "#FFF4DE"
+    purple: "#7654B8"
+    purpleSoft: "#F0EAFB"
+    red: "#C64545"
+    redSoft: "#FCECEC"
+    green: "#39815A"
+    greenSoft: "#EAF5EE"
+  textStyles:
+    title:
+      fontSize: 34
+      color: "$ink"
+      fontFamily: {latin: "Liter", ea: "MiSans"}
+      bold: true
+    subtitle:
+      fontSize: 15
+      color: "$muted"
+      fontFamily: {latin: "Liter", ea: "MiSans"}
+      lineHeight: 1.25
+    section:
+      fontSize: 18
+      color: "$ink"
+      fontFamily: {latin: "Liter", ea: "MiSans"}
+      bold: true
+    nodeTitle:
+      fontSize: 17
+      color: "$ink"
+      fontFamily: {latin: "Liter", ea: "MiSans"}
+      bold: true
+    body:
+      fontSize: 13
+      color: "$muted"
+      fontFamily: {latin: "Liter", ea: "MiSans"}
+      lineHeight: 1.25
+    small:
+      fontSize: 12
+      color: "$muted"
+      fontFamily: {latin: "Liter", ea: "MiSans"}
+      lineHeight: 1.2
+pages:
+  - pages/architecture.page

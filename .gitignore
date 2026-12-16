@@ -1,0 +1,13 @@
+/.claude
+
+# 生产环境文件（模板 docker/.env.example 保留）
+docker/.env
+docker/DEPLOYED_IMAGES.txt
+/DEPLOYED_COMMIT
+/var/lib/obsidian-livesync/
+*.rendered
+
+# Python 缓存与本机临时产物
+__pycache__/
+*.py[cod]
+.pytest_cache/

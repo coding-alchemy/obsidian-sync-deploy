@@ -1,0 +1,120 @@
+# 镜像引用中的 __PENDING_HOST_DIGEST__ 由 H3 在目标主机 pull + inspect 后替换为实际 digest。
+# opslib.deploy.check_pinned_images() 会拒绝占位值、:latest 和缺少 digest 的引用。
+name: obsidian-livesync
+
+services:
+  couchdb:
+    image: couchdb:3.5.1@sha256:__PENDING_HOST_DIGEST__
+    container_name: livesync-couchdb
+    restart: unless-stopped
+    environment:
+      COUCHDB_USER: ${COUCHDB_USER:?set in docker/.env}
+      COUCHDB_PASSWORD: ${COUCHDB_PASSWORD:?set in docker/.env}
+    ports:
+      - "127.0.0.1:5984:5984"
+    volumes:
+      - ${DATA_ROOT:?}/couchdb-data:/opt/couchdb/data
+      - ${DATA_ROOT:?}/couchdb-config:/opt/couchdb/etc/local.d
+      - ./config/livesync.ini:/opt/couchdb/etc/local.ini
+    healthcheck:
+      # 设计 §4.1.1 / P2-4B：必须核验预期管理员身份与 _admin 角色，且 name 与 roles 必须属于
+      # 同一个 userCtx 对象；只看 HTTP 成功或在整个响应里搜索 _admin 会让普通成员、截断响应
+      # 和「其他对象含 _admin」的结构异常响应蒙混过关。
+      # 只用镜像内已证明存在的 curl 与 POSIX shell 内建（不依赖 python/jq/sed/awk/tr/wc），
+      # 不回显凭据与响应正文。括号必须配平（拒绝截断 JSON），userCtx 之外的内容一律不采信。
+      # 本检查是容器内的结构化预检；管理员就绪的权威核验是宿主机侧的严格 JSON 解析
+      # （opslib.deploy.admin_session_ok / tests/check_site.py --admin-session），初始化与部署
+      # 门禁必须依赖后者，不得把本 healthcheck 单独作为管理员就绪验收依据。
+      test:
+        - CMD-SHELL
+        - |
+          set -eu
+          body=$$(curl -fsS -u "$$COUCHDB_USER:$$COUCHDB_PASSWORD" http://127.0.0.1:5984/_session) || exit 1
+          [ -n "$$body" ] || exit 1
+          case $$body in '{'*'}') ;; *) exit 1 ;; esac
+          rest=$$body
+          opens=0
+          closes=0
+          while [ -n "$$rest" ]; do
+            ch=$${rest%"$${rest#?}"}
+            rest=$${rest#?}
+            case $$ch in
+              '{') opens=$$((opens + 1)) ;;
+              '}') closes=$$((closes + 1)) ;;
+            esac
+          done
+          [ "$$opens" -eq "$$closes" ] || exit 1
+          case $$body in *'"ok":true'*) ;; *) exit 1 ;; esac
+          case $$body in *'"userCtx":{'*) ;; *) exit 1 ;; esac
+          ctx=$${body#*'"userCtx":'{}
+          ctx=$${ctx%%\}*}
+          case $$ctx in *'"name":"'"$$COUCHDB_USER"'"'*) ;; *) exit 1 ;; esac
+          case $$ctx in *'"roles":['*) ;; *) exit 1 ;; esac
+          roles=$${ctx#*'"roles":'[}
+          roles=$${roles%%]*}
+          case $$roles in *'"_admin"'*) ;; *) exit 1 ;; esac
+          exit 0
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [internal]
+
+  couchdb-init:
+    image: couchdb:3.5.1@sha256:__PENDING_HOST_DIGEST__
+    container_name: livesync-couchdb-init
+    restart: "no"
+    depends_on:
+      couchdb:
+        condition: service_healthy
+    environment:
+      COUCHDB_USER: ${COUCHDB_USER:?set in docker/.env}
+      COUCHDB_PASSWORD: ${COUCHDB_PASSWORD:?set in docker/.env}
+    volumes:
+      - ./scripts/couchdb-init.sh:/usr/local/bin/couchdb-init.sh:ro
+    entrypoint: ["/bin/bash", "/usr/local/bin/couchdb-init.sh"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [internal]
+
+  caddy:
+    image: caddy:2.10.2@sha256:__PENDING_HOST_DIGEST__
+    container_name: livesync-caddy
+    restart: unless-stopped
+    depends_on: [couchdb]
+    environment:
+      COUCHDB_DOMAIN: ${COUCHDB_DOMAIN:?set in docker/.env}
+      ACME_EMAIL: ${ACME_EMAIL:?set in docker/.env}
+      DASHBOARD_USER: ${DASHBOARD_USER:?set in docker/.env}
+      DASHBOARD_PASSWORD_HASH: ${DASHBOARD_PASSWORD_HASH:?set in docker/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ${CADDY_LOG_DIR:?}/Caddyfile.rendered:/etc/caddy/Caddyfile:ro
+      - ${CADDY_LOG_DIR:?}:/var/log/caddy
+      - ${DASHBOARD_DIR:?}:/srv/www/ops-status:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [internal]
+
+networks:
+  internal:
+    name: obsidian-livesync-internal
+
+volumes:
+  caddy-data:
+  caddy-config:
