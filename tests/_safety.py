@@ -19,6 +19,7 @@ import tempfile
 import sys
 import shutil
 import urllib.request
+import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
@@ -187,7 +188,19 @@ def blocked_io(feishu=None, write_root=None, restic=None):
                 connect = sqlite3.connect
 
                 def checked_db(path, *args, **kwargs):
-                    if not resolved(path).is_relative_to(root):
+                    raw = os.fsdecode(path)
+                    target = path
+                    if raw.startswith("file:") and kwargs.get("uri", False):
+                        parsed = urllib.parse.urlsplit(raw)
+                        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                        if (parsed.scheme != "file" or parsed.netloc or parsed.fragment
+                                or any(k != "mode" or v != "ro" for k, v in pairs)):
+                            return forbidden("sqlite3.connect")()
+                        file_path = urllib.parse.unquote(parsed.path, errors="strict")
+                        if not file_path or "\x00" in file_path:
+                            return forbidden("sqlite3.connect")()
+                        target = Path(file_path)
+                    if not resolved(target).is_relative_to(root):
                         return forbidden("sqlite3.connect")()
                     return connect(path, *args, **kwargs)
 

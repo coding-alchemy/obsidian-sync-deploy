@@ -1,5 +1,6 @@
 {
 	email {$ACME_EMAIL}
+	# <IP_SNI>
 	log default {
 		output stderr
 		level ERROR
@@ -15,6 +16,7 @@
 }
 
 {$COUCHDB_DOMAIN} {
+	# <IP_TLS>
 	@ops_root path /ops-status
 	redir @ops_root /ops-status/ 308
 

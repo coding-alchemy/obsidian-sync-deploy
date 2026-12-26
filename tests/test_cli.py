@@ -67,7 +67,7 @@ class CliCase(unittest.TestCase):
                          ("status", "logs", "test-alert", "start", "restart", "stop", "backup", "compact",
                           "restore-verify", "deploy", "rotate-password", "restore-drill",
                           "enable-backup-schedule", "pause-backup", "resume-backup", "collect",
-                          "scheduled-backup")}
+                          "scheduled-backup", "cert-status", "cert-check", "cert-recover")}
         # P2-4B：库名白名单来自受控部署映射来源（临时合成 docker/.env），不是进程环境变量。
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -447,11 +447,12 @@ class SudoersRenderTests(unittest.TestCase):
         text = ops_engine.render_sudoers(ROOT)
         self.assertIn(f"{ROOT}/scripts/ops.sh status,", text)
         self.assertIn(f"{ROOT}/scripts/ops.sh status --json", text)
+        self.assertIn(f"{ROOT}/scripts/ops.sh cert-status", text)
         for source in ("couchdb", "caddy", "backup", "monitor"):
             self.assertIn(f"{ROOT}/scripts/ops.sh logs {source}", text)
         self.assertIn(f"ops-agent ALL=(root) NOPASSWD: {ROOT}/scripts/ops-agent-exec.sh", text)
         for forbidden in ("backup", "compact", "deploy", "rotate-password", "prune-remote", "collect",
-                          "scheduled-backup", "ALL=(root) NOPASSWD: ALL"):
+                          "scheduled-backup", "cert-check", "cert-recover", "ALL=(root) NOPASSWD: ALL"):
             self.assertNotIn(f"ops.sh {forbidden}", text)
         self.assertNotIn("*", text)
         self.assertNotIn("SETENV", text)

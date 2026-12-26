@@ -1,9 +1,10 @@
 # Obsidian 跨终端同步与运维部署系统技术方案设计
 
-- **文档版本**：v1.4
-- **文档状态**：负责人于 2026-12-05 批准 v1.2 并授权编写执行计划；v1.3、v1.4 为 2026-12-14 两轮复评缺陷修复的同步修订，未改变已批准基线。Gate 0 四项兼容性实测仍待完成。
+- **文档版本** v1.5
+- **文档状态** 负责人于 2026-12-05 批准 v1.2 并授权编写执行计划。v1.3、v1.4 保留已批准基线。v1.5 记录 Gate 0 四项通过，范围限于同机双测试库的手动同步。生产部署及跨设备验收待执行。
 - **创建日期**：2026-12-04
-- **修订日期**：2026-12-14（v1.4：主机采样时间来源与历史值禁用、迁移事务原子性、维护区间持久化与查询、取消定时窗口 8 小时下限、清理回执在 forget/prune 前复核、ACL 映射冲突统一、容器健康检查与宿主机管理员就绪核验的职责划分、恢复来源拒绝越界符号链接、空值语义统一；v1.3：双根备份源与类型/可读性预检、本次挂起回执、主机指标独立缺测、通知冷却依据、序列基线、按事件时间的 5xx 维护判定、备份尝试与完整快照分列、维护截止时间来源、验收探测映射来源与 `_admin` 健康检查）；此前 2026-12-05 修订中断备份恢复顺序及清理保护快照来源
+- **本次修订** 2026-12-16，依据脱敏回执和两端文件比对更新 §1.2、§4.5 和 §6 第 1 项。
+- **历次修订** 2026-12-14（v1.4：主机采样时间来源与历史值禁用、迁移事务原子性、维护区间持久化与查询、取消定时窗口 8 小时下限、清理回执在 forget/prune 前复核、ACL 映射冲突统一、容器健康检查与宿主机管理员就绪核验的职责划分、恢复来源拒绝越界符号链接、空值语义统一；v1.3：双根备份源与类型/可读性预检、本次挂起回执、主机指标独立缺测、通知冷却依据、序列基线、按事件时间的 5xx 维护判定、备份尝试与完整快照分列、维护截止时间来源、验收探测映射来源与 `_admin` 健康检查）；此前 2026-12-05 修订中断备份恢复顺序及清理保护快照来源
 - **适用范围**：`obsidian-sync-deploy` 全仓工程设计（M1～M5）
 - **上游依据**：`specs/2026-12-04-obsidian-sync-deploy-requirements.md`（v1.4）、`docs/obsidian-livesync-guide.md`、`AGENTS.md`
 - **设计准则**：遵循 `karpathy-guidelines`（明确假设与取舍、零第三方运行时包依赖、剔除投机性双分支配置、定义可直接执行的验证判据）
@@ -22,10 +23,9 @@
 
 ### 1.2 上游技术约束与首传实测门禁
 
-1. **Gate 0：免管理员首传兼容性实测（待验证）**
-   - 源码核查已证实 `Self-hosted LiveSync 1.0.53` 的首次向导 `NewUser` 分支（`Restart and Initialise Server -> Overwrite Server`）会调用 `con.db.destroy()`，在 CouchDB `3.5` 下因非管理员无删库权而抛错。
-   - **待验证候选路径（尚未实测，严禁直接当成既定结论跳过验证）**：通过插件 `Settings -> Remote Configuration` 先配置 E2EE，再在 `Saved connections` 添加并激活 CouchDB 连接后触发同步（源码显示该分支以 `mode="settings"` 探活并通过普通文档 `PUT obsydian_livesync_version` 协商版本）。
-   - **执行顺序**：按负责人本次授权先编写执行计划。计划获批后，在单独授权的隔离环境中先执行 §4.5，将四项实测证据回填于此，再固化首传路径并进入后续工程实施。顺序及责任人见[执行路线图](plans/obsidian-sync-deploy/README.md)。
+1. **Gate 0 非管理员首传兼容性实测已通过**
+   - 官方插件 `1.0.53` 的首次向导 `Restart and Initialise Server → Overwrite Server` 分支会调用 `con.db.destroy()`。CouchDB 3.5 要求服务器管理员权限才能删库。禁止通过给客户端管理员凭据绕过此限制。
+   - 空库先由服务器建立。客户端走「远程配置 → Saved connections」，以普通成员激活连接，再启用 LiveSync、普通重启并手动同步。§4.5 记录实测边界与四项证据，生产试点仍需按[执行路线图](plans/obsidian-sync-deploy/README.md)完成权限与部署核验。
 2. **CouchDB 官方镜像入口权限改写与内置 `curl` 事实（核查自 `apache/couchdb-docker` `3.5.1` 与 `couchdb-pkg`）**
    - **`curl` 可用性**：官方 `Dockerfile` 虽在导入 GPG 阶段卸载过临时 `curl`，但后续安装的 `couchdb` deb 包声明了硬依赖 `Depends: curl`，最终镜像内自带 `/usr/bin/curl`。因此生产 `healthcheck` 与隔离恢复容器 `docker exec` 均直接使用容器内置 `curl`（并在 `deploy` 时通过 `docker run --rm <couchdb_image> curl --version` 做前置断言）。
    - **挂载目录权限被入口脚本重置为 `0755`**：官方 `docker-entrypoint.sh` 每次以 root 启动时均强制执行 `find /opt/couchdb/data -type d ! -perm 0755 -exec chmod -f 0755` 及文件 `0644`（`/opt/couchdb/etc` 同理），且 `livesync.ini` 挂载至 `/opt/couchdb/etc/local.ini` 不能加 `:ro`。因此仅在部署前将 `couchdb-data` 设为 `0750` 会在容器启动瞬间被改回 `0755`——**本设计改为对未挂入容器的宿主机父目录 `/var/lib/obsidian-livesync` 强制设置 `root:5984` `0750`**，利用 Linux VFS 父目录遍历权限彻底阻断宿主机其他非特权账号（如 `ops-agent`）访问子目录内的数据与 `docker.ini`。
@@ -69,7 +69,8 @@ obsidian-sync-deploy/
 │   └── obsidian-sync-ops/
 │       └── SKILL.md                 # Agent 运维 Skill（L1 直查 / L2 精确范围代办 / L3 禁入）
 ├── docs/
-│   └── obsidian-livesync-guide.md   # 面向用户的单一操作手册（Gate 0 与实现完成后同步对齐）
+│   ├── obsidian-livesync-guide.md   # 部署与运维，首传与接入见手册 §4
+│   └── obsidian-livesync-gate0.md   # 同机双测试库的逐步操作手册
 └── specs/
 ```
 
@@ -413,17 +414,27 @@ CREATE INDEX IF NOT EXISTS idx_maintenance_windows_time ON maintenance_windows(s
    - **逐库压缩**：持有 `maintenance.lock`，每库开始前查询 `/_active_tasks`，遇到在途数据库或视图压缩即停止提交。通过 `GET /<db>` 和数据目录所在分区的 `statvfs` 确认可用空间至少为 `sizes.active * 1.2 + 5 GiB` 后，提交 `POST /<db>/_compact`。返回 `202` 仅表示已受理，首次轮询为空时继续等待。每 2 秒检查，确认本次目标库压缩已完成才重读库信息并进入下一库。达到 `COMPACT_WAIT_TIMEOUT_SEC`（默认 `600s`）仍无法确认时，报告“仍在运行”或“完成状态未知”，结束本轮。
    - **`enable-backup-schedule` 硬性业务门禁**：执行前查询 `ops.db` 必须存在 `is_complete = 1 AND couchdb_restored = 1` 的备份记录，**且**实时请求带鉴权的 `127.0.0.1:5984/_up` 返回 `200`（若仅有完整快照但当前 `couchdb` 未恢复健康，直接拒绝写入每日停库 `cron`）。
 
-### 4.5 模块 M5：Gate 0 最小兼容性验证规程
+### 4.5 模块 M5 · Gate 0 非管理员首传实测
 
-计划获批后，在用户授权的隔离测试环境（CouchDB 3.5.1 与两套测试 Obsidian Vault）执行以下验证。按实际结果勾选断言，并在本节记录客户端版本、成功路径或失败步骤及脱敏证据。
+**范围与结论**　2026-12-16 通过。上海时间 21:22:05 至 22:21:43，同一台 Mac 的 Obsidian 1.15.1 打开两个独立测试目录，两端均为官方 Self-hosted LiveSync 1.0.53。A 有一篇合成笔记和一个 PDF，B 初始仅有插件配置。两者模拟同一逻辑 Vault 的两个副本，使用同一非管理员连接和 E2EE 配置。测试覆盖手动同步，未验证手机、跨设备、自动或持续同步、生产 HTTPS、备份与恢复。
 
-1. **隔离验证环境准备**：启动临时 `CouchDB 3.5.1`（绑定 `127.0.0.1:5984` 或受控测试 HTTPS 入口），用管理员完成单节点与 CORS 初始化，创建空库 `obsidian-gate0`、非管理员账号 `sync-gate0`（`roles: []`）及 `_security`（`admins: {names:[], roles:[]}`, `members: {names:["sync-gate0"], roles:[]}`），记录初始 `_security` JSON。
-2. **首台设备候选路径操作**：在测试 Vault 1（含普通笔记与附件）启用 `Self-hosted LiveSync 1.0.53`，进入 `Settings -> Remote Configuration` 配置 E2EE 口令，在 `Saved connections` 新增并激活 `sync-gate0` 连接后触发同步上传（观察是否需要服务端在建库时预置空 `obsydian_livesync_version` 文档，若需要则并入 §4.1.3 建库步骤）。
-3. **次台设备拉取与四项签核断言**：从测试 Vault 1 执行 `Copy settings as a new Setup URI`，在空测试 Vault 2 导入并执行 `Restart and Fetch Data`，核验：
-   - [ ] 断言 1：Vault 1 笔记与附件成功上传，Vault 2 完整拉取且双向修改一致；
-   - [ ] 断言 2：全程未在客户端填入管理员账号；
-   - [ ] 断言 3：抓包或代理日志确认全程无 `DELETE /obsidian-gate0` 数据库级删除请求；
-   - [ ] 断言 4：完成后查询 `GET /obsidian-gate0/_security`，与步骤 1 保存的初始 ACL 完全一致。
+**服务端基线**　隔离测试使用 `tests/gate0_admin.py`（提交 `15a85bf`）。Caddy 只在服务器回环发布 `127.0.0.1:15984`，Mac 经 SSH 本地转发访问。CouchDB 的 `5984` 仅在容器网络内可达。匿名根请求返回 401，三种 Obsidian 来源的预检均返回 204 并通过响应头校验。通过腾讯云内网镜像源按下列已核对的摘要拉取，隔离入口只替换两个镜像引用。
+
+| 组件 | 本次试验镜像摘要 |
+| --- | --- |
+| CouchDB 3.5.1 | `sha256:ccea1e8035bf7afd68336e24056a1ca9c1c46d7abe42da686322c0ac7218e5c2` |
+| Caddy 2.10.2 | `sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb` |
+
+**可复现路径**　管理员仅在终端建空库 `obsidian-gate0` 和成员 `sync-gate0`。A 经「远程配置」开启 E2EE，在 `Saved connections` 保存并激活连接。首次只激活连接时，日志提示应用未完成初始化，服务器未收到数据写入。再从设置搜索「启用 LiveSync」，执行启用和普通重启，本地扫描完成后运行 `Sync now`。插件自行建立同步参数，无需服务端预置 `obsydian_livesync_version`。A 首传后、B 接入前启动 `verify`。B 导入 A 的 Setup URI，经明确确认只在空 B 执行 `Join this device → Restart and Fetch Data`，选择以远程文件为准并保留本地额外文件。详见[逐步操作手册](../docs/obsidian-livesync-gate0.md)。
+
+**验收证据**
+
+- [x] **断言 1 · 首传、拉取与双向修改。** 首传 `doc_count` 从 0 增至 6，两个阶段均有成功的数据写入。操作者在 B 打开笔记和 PDF，两端初次文件 SHA-256 逐一一致。A、B 依次追加不同标记后对端均可见，最终两端笔记和 PDF 再次逐一比对一致。CouchDB 文档计数不等于 Vault 文件数。
+- [x] **断言 2 · 成员身份。** 初始化验证 `sync-gate0` 的 `roles=[]`。操作者确认两端均只使用该账号，未在客户端输入管理员凭据。脱敏访问日志不记录认证头，身份使用情况以操作者确认为准。
+- [x] **断言 3 · 无删库请求。** 代理日志连续覆盖起点至核验结束标记，共 400 条记录。按所有响应状态统计，库级 `DELETE` 为 0 次。
+- [x] **断言 4 · 授权不变。** 管理员从 `GET /obsidian-gate0/_security` 回读的完整 JSON 与初始值相等。`admins.names`、`admins.roles`、`members.roles` 均为空数组，`members.names` 仅含 `sync-gate0`。
+
+脱敏回执 `LiveSync-Gate0-20261216-receipt.txt` 由负责人在仓库外保管，SHA-256 为 `8505e4e9e42fd53674c6e8f2a34d272039dae3380a0bdadcee6f4e5d7968224f`。按负责人要求保留隔离环境运行，清理须另行授权。
 
 ---
 
@@ -437,7 +448,7 @@ CREATE INDEX IF NOT EXISTS idx_maintenance_windows_time ON maintenance_windows(s
 
 ## 6. 可直接验证的设计成功标准（Verification Matrix）
 
-1. **Gate 0 首传兼容性实测** → 验证：§4.5 四项断言均有脱敏记录后，才将候选步骤写为正式接入路径。
+1. **Gate 0 首传兼容性实测已通过**。§4.5 四项断言均已核对，接入步骤已回填至[操作手册 §4](../docs/obsidian-livesync-guide.md)。更换插件版本或改动首传路径后，需在隔离库重新验证。
 2. **静态检查、内置 `curl` 与宿主机父目录 `0750` 隔离验证** → 验证：
    - `bash -n scripts/*.sh`、`python3 -m py_compile scripts/*.py`、占位配置 `docker compose config -q` 返回 `0`；
    - 容器启动并再执行一次 `ops.sh restart` 后，检查顶层 `/var/lib/obsidian-livesync` 仍为 `root:5984` `0750`，切换至 `ops-agent` 执行 `ls /var/lib/obsidian-livesync/couchdb-data` 与读取 `couchdb-config/docker.ini` 均因 `Permission denied` 被拒。

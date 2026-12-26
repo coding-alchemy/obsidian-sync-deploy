@@ -1,4 +1,4 @@
-"""D1–D5 默认命令处理器：把 ops_engine 的 15 个生产命令接到宿主机接口和已有判定库。
+"""D1–D5 默认命令处理器：把业务命令（含 L2 cert-check/cert-recover）接到宿主机接口和已有判定库。
 
 所有外部交互都经过 ``opslib.hostio.Host`` 的固定 Program+argv、回环 HTTP 与本地
 文件接口；测试通过显式传入替身 host 替换（不以环境变量选择测试执行器）。
@@ -282,11 +282,13 @@ def _require_deploy_templates(host):
             raise CommandError(str(exc)) from None
     domain = host.get("COUCHDB_DOMAIN")
     email = host.get("ACME_EMAIL")
-    if (not re.fullmatch(r"(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}", domain)
-            or domain.lower().endswith(".invalid")
-            or not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[A-Za-z]{2,63}", email)
+    try:
+        deploy.endpoint_kind(domain)
+    except ValueError:
+        raise CommandError("同步地址无效") from None
+    if (not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[A-Za-z]{2,63}", email)
             or email.lower().endswith(".invalid")):
-        raise CommandError("同步域名或 ACME_EMAIL 无效")
+        raise CommandError("ACME_EMAIL 无效")
     if not _valid_bcrypt_hash(host.get("DASHBOARD_PASSWORD_HASH") or ""):
         raise CommandError("DASHBOARD_PASSWORD_HASH 不是受支持的 bcrypt 哈希")
     # 模板占位值必须由 H3 在目标主机填充；这里统一由 load_effective_mappings 校验。
@@ -410,6 +412,7 @@ def _probe_couchdb_image_curl(host):
 
 
 _CADDY_APPLIED_KEY = "caddy_applied_config_sha256"
+_CADDY_APPLIED_ADDRESS_KEY = "caddy_applied_address_sha256"
 
 
 def _validate_caddy_candidate(host, rendered):
@@ -445,6 +448,7 @@ def _validate_caddy_candidate(host, rendered):
 def _apply_caddy_config(host, conn, rendered):
     """候选有变化或未应用时校验→原子写→只重建 Caddy；完全相同仍走普通 up。"""
     digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    address_digest = hashlib.sha256(host.require("COUCHDB_DOMAIN").encode("utf-8")).hexdigest()
     try:
         disk = host.caddy_rendered.read_text(encoding="utf-8")
     except OSError:
@@ -453,6 +457,9 @@ def _apply_caddy_config(host, conn, rendered):
         r = host.compose("up", "-d", "--no-deps", "caddy")
         if not getattr(r, "ok", False):
             raise CommandError("Caddy 启动失败")
+        if state.get_kv(conn, _CADDY_APPLIED_ADDRESS_KEY) != address_digest:
+            state.set_kv(conn, _CADDY_APPLIED_ADDRESS_KEY, address_digest, _now(host))
+            conn.commit()
         return False
     _validate_caddy_candidate(host, rendered)
     from ops_engine import write_atomic
@@ -461,6 +468,7 @@ def _apply_caddy_config(host, conn, rendered):
     if not getattr(r, "ok", False):
         raise CommandError("Caddy 配置应用失败")
     state.set_kv(conn, _CADDY_APPLIED_KEY, digest, _now(host))
+    state.set_kv(conn, _CADDY_APPLIED_ADDRESS_KEY, address_digest, _now(host))
     conn.commit()
     return True
 
@@ -543,6 +551,12 @@ def handle_deploy(call, host=None):
     try:
         _validate_deploy_paths(host)
         mappings = _require_deploy_templates(host)
+        try:
+            template = hostio.read_text(host.caddy_template, "Caddy 模板")
+            rendered = deploy.render_caddy(template, [m["db_name"] for m in mappings],
+                                           address=host.require("COUCHDB_DOMAIN"))
+        except (ValueError, hostio.HostError):
+            raise CommandError("Caddy 模板或站点无效") from None
         if host.state_dir.is_relative_to(host.data_root) and not host.data_root.exists():
             host.data_root.mkdir(parents=True, mode=0o750)
             os.chown(host.data_root, 0, 5984)
@@ -583,9 +597,7 @@ def handle_deploy(call, host=None):
                 if any(item["action"] == "reject" for item in plan):
                     return _reject(call, "Vault 预检未通过，保留原状态")
                 created, cross = _deploy_vaults(host, plan)
-                # 6. 渲染并启动 Caddy（模板优先）
-                template = hostio.read_text(host.caddy_template, "Caddy 模板")
-                rendered = deploy.render_caddy(template, [m["db_name"] for m in mappings])
+                # 6. 应用预检后生成的候选 Caddy 配置并启动
                 _apply_caddy_config(host, conn, rendered)
                 _ensure_service_accounts(host)
                 _install_host_files(host, conn)
@@ -1200,6 +1212,70 @@ def _caddy_probe(host):
         return 0
 
 
+def _cert_probe(host) -> tuple[str, int | None]:
+    hostio.require_private_file(host.env_file)
+    address = host.require("COUCHDB_DOMAIN")
+    deploy.endpoint_kind(address)
+    service = host.container_state("caddy")
+    if service != "running":
+        return ("exited" if service == "exited" else "unknown"), None
+    hours = host.cert_hours_left(address)
+    if hours is None or hours < 0:
+        return "tls_unavailable", None
+    return ("ok" if _caddy_probe(host) else "unexpected_http"), hours
+
+
+def handle_cert_check(call, host=None):
+    try:
+        result, hours = _cert_probe(_host(call, host))
+    except (OSError, ValueError, hostio.HostError):
+        return _fail(call, "无法核验站点配置或容器")
+    _say(call, f"本机 HTTPS {result}，证书剩余小时 {hours if hours is not None else '未知'}")
+    return EXIT_OK if result == "ok" else EXIT_FAILED
+
+
+def handle_cert_recover(call, host=None):
+    host = _host(call, host)
+    try:
+        with state.maintenance_lock(host.lock_path):
+            if not host.state_db_path.is_file():
+                return _reject(call, "状态库不存在")
+            uri = host.state_db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.execute("PRAGMA query_only = ON").fetchone()
+                storage.require_idle(conn)
+                if _get_stop_mode(conn) != "none":
+                    return _reject(call, "人工停机中")
+                digest = state.get_kv(conn, _CADDY_APPLIED_KEY)
+                address_digest = state.get_kv(conn, _CADDY_APPLIED_ADDRESS_KEY)
+            result, _ = _cert_probe(host)
+            if result == "ok":
+                _say(call, "入口正常，未重启")
+                return EXIT_OK
+            if result not in ("exited", "tls_unavailable"):
+                return _reject(call, "容器状态或匿名鉴权异常，请人工核对")
+            expected = deploy.render_caddy(
+                hostio.read_text(host.caddy_template, "Caddy 模板"),
+                [m["db_name"] for m in _mappings(call)],
+                address=host.require("COUCHDB_DOMAIN"))
+            disk = hostio.read_text(host.caddy_rendered, "Caddy 生效配置")
+            current_address_digest = hashlib.sha256(
+                host.require("COUCHDB_DOMAIN").encode("utf-8")).hexdigest()
+            if (not address_digest or address_digest != current_address_digest
+                    or disk != expected or hashlib.sha256(disk.encode()).hexdigest() != digest):
+                return _reject(call, "配置不一致，请由管理员核对部署")
+            if not host.compose("restart", "--no-deps", "caddy").ok:
+                return _fail(call, "Caddy 启动失败")
+            for delay in (0, 2, 5, 10):
+                host.sleep(delay)
+                if _cert_probe(host)[0] == "ok":
+                    _say(call, "本机 HTTPS 已恢复")
+                    return EXIT_OK
+            return _fail(call, "尚未验证恢复，稍后仅执行 cert-check")
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, hostio.HostError, CommandError):
+        return _fail(call, "锁、状态或站点核验失败")
+
+
 def _recover_residual(conn, host, now):
     """获锁后按 active_job 类型处置残留；以 job_target 精确定位本次 run 与窗口。
 
@@ -1275,6 +1351,8 @@ def _deliver_pending(host, conn, pending, now):
         action = item.get("action")
         text = item.get("text") or "\n".join(
             [action or "", item.get("rule_id", ""), item.get("target", "")])
+        if item.get("rule_id") == "cert_expiring_14d" and action == "ALERT":
+            text += "\n" + item["severity"]
         try:
             sent = monitor.send_feishu(webhook, host.get("FEISHU_SECRET") or "", text)
         except Exception:
@@ -1343,8 +1421,13 @@ def handle_collect(call, host=None):
                 log = monitor.read_log_window(host.caddy_log_dir / "access.log",
                                               monitor.load_log_cursor(conn), vaults, windows)
                 rows = monitor.sample_vaults(conn, vaults, _collect_fetch(host), now, log)
-                domain = host.get("COUCHDB_DOMAIN")
-                cert_days = host.cert_days_left(domain) if domain else None
+                domain = host.get("COUCHDB_DOMAIN") or ""
+                try:
+                    mode = deploy.endpoint_kind(domain)
+                except ValueError:
+                    mode = None
+                hours = host.cert_hours_left(domain) if mode == "ipv4" else None
+                cert_days = host.cert_days_left(domain) if mode == "domain" else None
                 couchdb_up, couchdb_probe_started_at, couchdb_observed_at = _container_health(
                     host, "couchdb", _health_up)
                 caddy_up, _, _ = _container_health(host, "caddy", _caddy_probe)
@@ -1355,6 +1438,7 @@ def handle_collect(call, host=None):
                     "sampled_at": now, "residual": residual, "outcome": outcome,
                     "couchdb_probe_started_at": couchdb_probe_started_at,
                     "couchdb_observed_at": couchdb_observed_at,
+                    "cert_mode": mode, "cert_hours_left": hours,
                 })
                 notify = bool(str(host.get("FEISHU_WEBHOOK") or "").strip())
                 # 避免备份在读取恢复证据与写入告警之间提交收尾。
@@ -1979,4 +2063,6 @@ COMMANDS = {
     "compact": handle_compact,
     "restore-verify": handle_restore_verify,
     "restore-drill": handle_restore_drill,
+    "cert-check": handle_cert_check,
+    "cert-recover": handle_cert_recover,
 }

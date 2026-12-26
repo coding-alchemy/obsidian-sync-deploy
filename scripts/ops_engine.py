@@ -4,10 +4,11 @@
 顺序固定：解析参数 → 权限校验 → 作用域与确认参数比较 → 分派。权限校验先于任何凭据读取、
 状态库打开和操作分派。
 
-默认 HANDLERS 已接通 opslib.commands 的 15 个生产处理器（deploy / rotate-password /
+默认 HANDLERS 已接通 opslib.commands 的生产处理器（deploy / rotate-password /
 start / stop / restart / backup / scheduled-backup / enable-backup-schedule /
 pause-backup / resume-backup / test-alert / collect / compact / restore-verify /
-restore-drill）；status / logs 保持只读发布快照入口。生产处理器经 opslib.hostio 的
+restore-drill / cert-check / cert-recover）；status / logs / cert-status 为 L1 只读入口，
+cert-check / cert-recover 为 L2 证书动作（固定 caddy-only）。生产处理器经 opslib.hostio 的
 宿主机接口执行，测试可显式传入 handlers 替身。权限、作用域与确认判定保持不变。
 
 远端清理不在本 CLI 注册任何子命令：生产侧任何参数组合都无法分派真实 forget / prune /
@@ -38,11 +39,13 @@ AGENT_USERS = ("ops-agent", "ops-probe")
 LOG_SOURCES = ("couchdb", "caddy", "backup", "monitor")
 FULL_ID_RE = re.compile(r"[0-9a-f]{64}")
 
-L1 = ("status", "logs")
+L1 = ("status", "logs", "cert-status")
 L2 = ("test-alert", "start", "restart", "stop", "backup", "compact", "restore-verify")
 L3 = ("deploy", "rotate-password", "restore-drill", "enable-backup-schedule",
       "pause-backup", "resume-backup")
 INTERNAL = ("collect", "scheduled-backup")
+CERT_ACTIONS = ("cert-check", "cert-recover")
+L2 += CERT_ACTIONS
 LEVELS = {name: "L1" for name in L1}
 LEVELS.update({name: "L2" for name in L2})
 LEVELS.update({name: "L3" for name in L3})
@@ -50,7 +53,8 @@ LEVELS.update({name: "INTERNAL" for name in INTERNAL})
 
 COLLECT_CRON = "*/5 * * * * root {root}/scripts/ops.sh collect"
 BACKUP_CRON = "20 3 * * * root {root}/scripts/ops.sh scheduled-backup"
-SUDOERS_L1 = ("status", "status --json", "logs couchdb", "logs caddy", "logs backup", "logs monitor")
+SUDOERS_L1 = ("status", "status --json", "logs couchdb", "logs caddy", "logs backup", "logs monitor",
+              "cert-status")
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -90,6 +94,8 @@ def configured_vaults(env):
 
 def actual_scope(command, args, env):
     """从解析后的业务参数计算实际作用域；参数不合法抛 ValueError（调用方返回 2）。"""
+    if command in CERT_ACTIONS:
+        return "caddy-only"
     if command == "test-alert":
         return "feishu"
     if command in ("start", "restart"):
@@ -179,7 +185,8 @@ def read_published_log(source, env=None):
 
 
 ALLOWED_HOST_KEYS = ("sampled_at", "caddy_up", "couchdb_up", "cert_days_left", "disk_used_pct",
-                      "disk_free_bytes", "mem_avail_bytes", "swap_used_bytes")
+                      "disk_free_bytes", "mem_avail_bytes", "swap_used_bytes",
+                      "cert_mode", "cert_hours_left")
 ALLOWED_VAULT_KEYS = ("db_status", "log_window_status", "file_bytes", "active_bytes", "external_bytes",
                       "est_frag_bytes", "doc_count", "doc_del_count", "last_ok_req_at",
                       "last_seq_change_at", "seq_baseline_at", "win_ok_reqs", "win_auth_err_reqs",
@@ -280,6 +287,15 @@ def handle_status(call):
         call.out.write("状态：未知（尚未发布）\n")
         return EXIT_OK
     call.out.write(render_status_text(view))
+    return EXIT_OK
+
+
+def handle_cert_status(call):
+    view = status_view(read_published_status(call.env)) or {}
+    host = view.get("host") or {}
+    keys = ("sampled_at", "caddy_up", "cert_mode", "cert_days_left", "cert_hours_left")
+    summary = {key: host.get(key) for key in keys}
+    call.out.write(json.dumps(summary, sort_keys=True) + "\n")
     return EXIT_OK
 
 
@@ -459,6 +475,7 @@ def _default_commands():
 
 HANDLERS = _default_commands()
 HANDLERS.update({"status": handle_status, "logs": handle_logs})
+HANDLERS["cert-status"] = handle_cert_status
 
 
 # ------------------------------------------------------------------ 解析与分派
@@ -478,8 +495,11 @@ def build_parser():
     p = add("status")
     p.add_argument("--json", action="store_true", dest="as_json")
     add("logs").add_argument("source", choices=LOG_SOURCES)
+    add("cert-status")
 
     confirm_opts(add("test-alert"))
+    for name in CERT_ACTIONS:
+        confirm_opts(add(name))
     for _name in ("start", "restart"):
         _p = add(_name)
         _p.add_argument("--all", action="store_true")
@@ -550,7 +570,7 @@ def main(argv=None, *, env=None, stdin=None, stdout=None, handlers=None, isatty=
     except ValueError as exc:
         out.write(f"参数错误：{exc}\n")
         return EXIT_USAGE
-    if needs_confirmation(level, agent=args.agent, isatty=isatty):
+    if command in CERT_ACTIONS or needs_confirmation(level, agent=args.agent, isatty=isatty):
         try:
             confirm(command, scope, approved_action, approved_scope)
         except ValueError as exc:

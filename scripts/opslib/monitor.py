@@ -93,9 +93,9 @@ RULES = (
      "recover": "新刷新 cos_ref_dedup_bytes < 38 GiB 且 stale == '0'",
      "threshold": 40 * GIB, "recover_threshold": 38 * GIB},
     {"rule_id": "cert_expiring_14d", "severity": "WARNING", "target": "cert",
-     "trigger": "cert_days_left < 14",
+     "trigger": "域名 <14 天，IPv4 <48 小时预警、<24 小时严重",
      "suppress": "stop_mode == 'manual_stop_all' 抑制",
-     "recover": "新采到有效 cert_days_left >= 14",
+     "recover": "同模式有效样本恢复到预警线及以上",
      "threshold": 14, "recover_threshold": 14},
     {"rule_id": "vault_5xx", "severity": "WARNING", "target": "<db>",
      "trigger": "单库 log_window_status == 'ok' 且 win_server_err_reqs > 0",
@@ -123,7 +123,8 @@ RULE_BY_ID = {rule["rule_id"]: rule for rule in RULES}
 
 # 发布时允许输出的脱敏字段白名单（不含任何凭据、URL、路径、进程号与错误原文）。
 PUBLIC_HOST_KEYS = ("sampled_at", "caddy_up", "couchdb_up", "cert_days_left", "disk_used_pct",
-                    "disk_free_bytes", "mem_avail_bytes", "swap_used_bytes")
+                    "disk_free_bytes", "mem_avail_bytes", "swap_used_bytes",
+                    "cert_mode", "cert_hours_left")
 PUBLIC_VAULT_KEYS = ("db_status", "log_window_status", "file_bytes", "active_bytes", "external_bytes",
                      "est_frag_bytes", "doc_count", "doc_del_count", "last_ok_req_at", "last_seq_change_at",
                      "seq_baseline_at", "win_ok_reqs", "win_auth_err_reqs", "win_server_err_reqs",
@@ -834,9 +835,9 @@ def evaluate(snapshot, now):
     def was_active(rule_id, target):
         return bool(active.get(alert_key(rule_id, target)))
 
-    def emit(rule_id, target, state):
+    def emit(rule_id, target, state, severity=None):
         result = {"rule_id": rule_id, "target": target,
-                  "severity": RULE_BY_ID[rule_id]["severity"], "state": state}
+                  "severity": severity or RULE_BY_ID[rule_id]["severity"], "state": state}
         if state == "unknown" and was_active(rule_id, target):
             result["continuity"] = "awaiting_evidence"
         elif state == "suppressed" and was_active(rule_id, target):
@@ -951,13 +952,16 @@ def evaluate(snapshot, now):
         emit("cos_dedup_warn_40g", "cos", "firing" if cos_active else "unknown")
 
     # cert_expiring_14d
-    days = host.get("cert_days_left")
+    ip = host.get("cert_mode") == "ipv4"
+    left = host.get("cert_hours_left" if ip else "cert_days_left")
+    limit = 48 if ip else RULE_BY_ID["cert_expiring_14d"]["threshold"]
     if stop_mode == "manual_stop_all":
         emit("cert_expiring_14d", "cert", "suppressed")
-    elif days is None:
+    elif left is None:
         emit("cert_expiring_14d", "cert", "unknown")
-    elif days < RULE_BY_ID["cert_expiring_14d"]["threshold"]:
-        emit("cert_expiring_14d", "cert", "firing")
+    elif left < limit:
+        emit("cert_expiring_14d", "cert", "firing",
+             "CRITICAL" if ip and left < 24 else "WARNING")
     else:
         emit("cert_expiring_14d", "cert", "healthy")
 
@@ -1032,15 +1036,20 @@ def apply_alert_states(conn, results, now, cooldown_sec=DEFAULT_COOLDOWN_SEC, *,
             key = alert_key(result["rule_id"], result["target"])
             row = conn.execute(
                 "SELECT is_active, COALESCE(is_firing,is_active), first_triggered_at,"
-                " last_notified_at, last_summary, last_alert_at FROM alert_states WHERE alert_key=?",
+                " last_notified_at, last_summary, last_alert_at, severity FROM alert_states WHERE alert_key=?",
                 (key,)).fetchone()
-            was_active, was_firing, first_triggered, last_notified, summary, last_alert = (
-                row if row else (0, 0, None, None, None, None))
+            was_active, was_firing, first_triggered, last_notified, summary, last_alert, previous_severity = (
+                row if row else (0, 0, None, None, None, None, None))
             observed = result["state"]
             is_firing = int(observed == "firing" or (was_firing and observed in ("unknown", "suppressed")))
             if is_firing and not was_firing:
                 first_triggered = now
                 last_alert = None
+            if result["rule_id"] == "cert_expiring_14d" and was_firing:
+                if observed in ("unknown", "suppressed") and previous_severity:
+                    result["severity"] = previous_severity
+                elif observed == "firing" and previous_severity == "WARNING" and result["severity"] == "CRITICAL":
+                    last_alert = None
             action = None
             if notify:
                 cooldown_elapsed = last_alert is None or now - last_alert >= cooldown_sec
@@ -1221,6 +1230,10 @@ def build_status(conn, now, host_sampled_at=None, configuration=None):
         if isinstance(saved, dict) and saved.get("sampled_at") == host["sampled_at"]:
             context = saved
             maintenance.update(residual_job=context.get("residual"), recovery_outcome=context.get("outcome"))
+    mode = context.get("cert_mode")
+    hours = context.get("cert_hours_left")
+    host["cert_mode"] = mode if mode in ("domain", "ipv4") else None
+    host["cert_hours_left"] = hours if mode == "ipv4" and type(hours) is int else None
     _published_couchdb_recovery(conn, host, maintenance, context)
 
     dedup_raw = kv("cos_ref_dedup_bytes")
@@ -1256,15 +1269,23 @@ def build_status(conn, now, host_sampled_at=None, configuration=None):
         }
 
     alert_rows = conn.execute(
-        "SELECT alert_key,is_active,COALESCE(is_firing,is_active) FROM alert_states"
+        "SELECT alert_key,is_active,COALESCE(is_firing,is_active),severity FROM alert_states"
         " WHERE is_active=1 OR is_firing=1").fetchall()
-    active_alerts = {key: True for key, _, firing in alert_rows if firing}
-    pending_resolutions = {key for key, active, firing in alert_rows if active and not firing}
+    active_alerts = {key: True for key, _, firing, _ in alert_rows if firing}
+    pending_resolutions = {key for key, active, firing, _ in alert_rows if active and not firing}
+    cert_key = alert_key("cert_expiring_14d", "cert")
+    cert_prior_sev = next((sev for key, _, firing, sev in alert_rows
+                           if firing and key == cert_key), None)
 
     status = {"sampled_at": now, "maintenance": maintenance, "backup": backup, "host": host,
               "cos": cos, "vaults": vaults, "active_alerts": active_alerts, "configuration": config,
               "pending_resolutions": pending_resolutions}
     status["alerts"] = evaluate(status, now)
+    if cert_prior_sev in ("WARNING", "CRITICAL"):
+        for item in status["alerts"]:
+            if (item["rule_id"] == "cert_expiring_14d"
+                    and item.get("continuity") in ("awaiting_evidence", "suppressed_existing")):
+                item["severity"] = cert_prior_sev
     return status
 
 
@@ -1548,7 +1569,8 @@ figcaption{padding-top:.45rem;font-size:.82rem;color:#425d54}.capacity{color:#15
         ("Caddy", {1: "正常", 0: "不可用"}.get(host.get("caddy_up"))),
         ("维护任务", {"none": "空闲", "backup": "备份", "compact": "压缩",
                       "restore_verify": "隔离恢复"}.get(maintenance.get("active_job"))),
-        ("证书剩余天数", host.get("cert_days_left")),
+        (("证书剩余小时", host.get("cert_hours_left")) if host.get("cert_mode") == "ipv4"
+         else ("证书剩余天数", host.get("cert_days_left"))),
         ("磁盘用量", None if host.get("disk_used_pct") is None else f'{host["disk_used_pct"]}%'),
         ("磁盘可用", size(host.get("disk_free_bytes"))),
         ("可用内存", size(host.get("mem_avail_bytes"))),

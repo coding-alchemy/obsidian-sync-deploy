@@ -15,6 +15,7 @@ import socket
 import ssl
 import subprocess
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -343,6 +344,7 @@ class Host:
         # Compose 优先读取进程环境。显式给出与宿主机验证一致的挂载源。
         env = dict(os.environ, DATA_ROOT=str(self.data_root), DASHBOARD_DIR=str(self.dashboard_dir),
                    CADDY_LOG_DIR=str(self.caddy_log_dir))
+        env.pop("COUCHDB_DOMAIN", None)
         return self.run(["docker", "compose", "--env-file", str(self.env_file),
                          "-f", str(self.compose_file), *args], timeout=timeout, env=env)
 
@@ -435,21 +437,22 @@ class Host:
         except (OSError, ssl.SSLError, ValueError):
             return 0
 
-    def cert_days_left(self, domain: str) -> int | None:
-        """读取 127.0.0.1:443 证书的剩余天数；失败返回 None（unknown）。"""
+    def cert_hours_left(self, domain: str) -> int | None:
+        """读取 127.0.0.1:443 按 domain 校验证书的剩余小时数；失败返回 None（unknown）。"""
         try:
             context = ssl.create_default_context()
-            with socket.create_connection(("127.0.0.1", 443), timeout=5) as raw:
-                with context.wrap_socket(raw, server_hostname=domain) as sock:
-                    cert = sock.getpeercert()
-            not_after = cert.get("notAfter") if isinstance(cert, dict) else None
-            if not not_after:
-                return None
-            import email.utils
-            ts = email.utils.parsedate_to_datetime(not_after).timestamp()
-            return int((ts - time.time()) // 86400)
-        except Exception:
+            with closing(socket.create_connection(("127.0.0.1", 443), timeout=5)) as raw:
+                with closing(context.wrap_socket(raw, server_hostname=domain)) as sock:
+                    not_after = sock.getpeercert()["notAfter"]
+            expiry = ssl.cert_time_to_seconds(not_after)
+            return int((expiry - time.time()) // 3600)
+        except (OSError, KeyError, TypeError, ValueError):
             return None
+
+    def cert_days_left(self, domain: str) -> int | None:
+        """读取 127.0.0.1:443 证书的剩余天数；失败返回 None（unknown）。"""
+        hours = self.cert_hours_left(domain)
+        return None if hours is None else hours // 24
 
     def now(self) -> int:
         return int(time.time())

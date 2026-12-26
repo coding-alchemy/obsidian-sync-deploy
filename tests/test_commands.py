@@ -29,15 +29,17 @@ class HostioTests(unittest.TestCase):
 class DefaultHandlerTests(unittest.TestCase):
     NAMES = ("deploy", "rotate-password", "start", "stop", "restart", "backup",
              "scheduled-backup", "enable-backup-schedule", "pause-backup", "resume-backup",
-             "test-alert", "collect", "compact", "restore-verify", "restore-drill")
+             "test-alert", "collect", "compact", "restore-verify", "restore-drill",
+             "cert-check", "cert-recover")
 
-    def test_all_fifteen_commands_have_default_handler_not_stub(self):
+    def test_registered_commands_have_default_handlers(self):
         for name in self.NAMES:
             with self.subTest(name=name):
                 handler = ops_engine.HANDLERS.get(name)
                 self.assertTrue(callable(handler))
                 self.assertIsNot(handler, ops_engine.not_wired)
-        self.assertEqual(len(self.NAMES), 15)
+        self.assertEqual(set(self.NAMES), set(ops_engine.HANDLERS) - set(ops_engine.L1))
+        self.assertEqual(set(ops_engine.HANDLERS), set(ops_engine.LEVELS))
 
     def test_backup_without_window_is_rejected_from_main(self):
         with tempfile.TemporaryDirectory() as tmp:

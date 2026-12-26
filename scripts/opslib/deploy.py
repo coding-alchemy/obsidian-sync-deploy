@@ -3,6 +3,7 @@
 本模块不发 HTTP 请求、不写数据库、不生成密码。调用方先取得查询结果，再据此决定
 建号 / 跳过 / 停止；拒绝原因只含库名、用户名和字段名，不含查询返回的任何值。
 """
+import ipaddress
 import json
 import os
 import re
@@ -237,8 +238,29 @@ LOG_FIXED_SEGMENTS = ("ops-status", "_up", "_session", "_cluster_setup", "_users
 PLACEHOLDER_TOKENS = ("__PENDING", "REPLACE_ME", "CHANGE_ME", "<", ">")
 
 
-def render_caddy(template: str, names: list) -> str:
+def endpoint_kind(value: str) -> str:
+    """裸域名返回 domain，规范字符串公网 IPv4 返回 ipv4；其余一律抛 ValueError。"""
+    if not isinstance(value, str):
+        raise ValueError("同步地址无效")
+    if (len(value) <= 253
+            and re.fullmatch(r"(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}", value)
+            and not value.lower().endswith(".invalid")):
+        labels = value.split(".")
+        if all(1 <= len(label) <= 63 and not label.startswith("-")
+               and not label.endswith("-") for label in labels):
+            return "domain"
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise ValueError("同步地址无效") from None
+    if str(addr) != value or not addr.is_global or addr.is_multicast or addr.is_reserved:
+        raise ValueError("需要公网 IPv4")
+    return "ipv4"
+
+
+def render_caddy(template: str, names: list, *, address=None) -> str:
     """把已通过白名单的库名按正则字面值转义后拼成 <VAULT_ALT>，生成只读挂载的运行文件。"""
+    kind = endpoint_kind(address) if address is not None else None
     if not names or template.count(VAULT_ALT_MARKER) != 1:
         raise ValueError("库名或模板标记无效")
     for name in names:
@@ -246,6 +268,24 @@ def render_caddy(template: str, names: list) -> str:
             raise ValueError("库名未通过白名单校验")
     if len(set(names)) != len(names):
         raise ValueError("库名重复")
+    if kind == "ipv4":
+        if any(template.count(tag) != 1
+               for tag in ("<IP_SNI>", "<IP_TLS>", "# <IP_SNI>", "# <IP_TLS>")):
+            raise ValueError("IP 证书模板不完整")
+        sni = "default_sni " + address
+        tls = (
+            "tls {\n"
+            "\t\tissuer acme {\n"
+            "\t\t\tdir https://acme-v02.api.letsencrypt.org/directory\n"
+            "\t\t\tprofile shortlived\n"
+            "\t\t\tdisable_tlsalpn_challenge\n"
+            "\t\t}\n"
+            "\t}"
+        )
+        template = template.replace("# <IP_SNI>", sni).replace("# <IP_TLS>", tls)
+    else:
+        template = (template.replace("\t# <IP_SNI>\n", "").replace("\t# <IP_TLS>\n", "")
+                    .replace("# <IP_SNI>", "").replace("# <IP_TLS>", ""))
     ordered = sorted(names, key=lambda n: (-len(n), n))  # 共前缀库先匹配较长者
     return template.replace(VAULT_ALT_MARKER, "|".join(re.escape(name) for name in ordered))
 

@@ -1,0 +1,8 @@
+{
+  "pinned": [
+    "obsidian-livesync:view-log",
+    "obsidian-livesync:livesync-history",
+    "obsidian-livesync:inspect-database-integrity",
+    "obsidian-livesync:livesync-replicate"
+  ]
+}
